@@ -196,6 +196,48 @@ fn get_messages(chat_id: i64, app_handle: tauri::AppHandle) -> Result<Vec<Messag
     Ok(messages)
 }
 
+#[tauri::command]
+fn delete_chat(chat_id: i64, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let app_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?;
+    let db_path = app_dir.join("owl_database.db");
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+
+    // 1. Delete all messages in this chat first (cleanup)
+    conn.execute("DELETE FROM messages WHERE chat_id = ?", params![chat_id])
+        .map_err(|e| e.to_string())?;
+
+    // 2. Delete the chat itself
+    conn.execute("DELETE FROM chats WHERE id = ?", params![chat_id])
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn rename_chat(
+    chat_id: i64,
+    new_title: String,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    let app_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?;
+    let db_path = app_dir.join("owl_database.db");
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "UPDATE chats SET title = ? WHERE id = ?",
+        params![new_title, chat_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -211,7 +253,9 @@ pub fn run() {
             save_chat,
             get_chats,
             save_message,
-            get_messages
+            get_messages,
+            delete_chat,
+            rename_chat,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

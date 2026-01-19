@@ -2,13 +2,27 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { invoke } from "@tauri-apps/api/core";
   import { marked } from "marked";
-  import { tick } from "svelte";
-  import { onMount } from "svelte";
+  import { tick, onMount } from "svelte";
+
+  // --- INTERFACES ---
+  // Matches Rust `ChatEntry`
+  interface Chat {
+    id: number;
+    title: string;
+    timestamp: string;
+  }
+
+  // Matches Rust `MessageEntry`
+  interface Message {
+    role: "user" | "assistant";
+    content: string;
+  }
 
   // --- CONFIGURATION ---
+  // Configure Marked for code highlighting and copy buttons
   const renderer = new marked.Renderer();
   renderer.code = ({ text, lang }) => {
-    const id = Math.random().toString(36).substr(2, 9);
+    const id = Math.random().toString(36).slice(2, 11);
     return `
       <div class="relative group my-4">
         <div class="absolute right-2 top-2 opacity-0 group-hover:opacity-100 transition">
@@ -23,87 +37,122 @@
   };
   marked.setOptions({ renderer });
 
-  // --- STATE ---
-  let message = $state("");
+  // --- STATE MANAGEMENT ---
+  // UI Flags
   let isThinking = $state(false);
+  let activeMenu = $state<string | number | null>(null);
+
+  // History
   let showHistory = $state(true);
   let showFiles = $state(true);
-  let activeMenu = $state<string | number | null>(null);
-  let chatHistory = $state([
-    {
-      role: "assistant",
-      text: "Hello! I can read your documents. How can I help today?",
-    },
-  ]);
-  let files = $state<any[]>([]); // Add this if you haven't already
-  // Start with an empty list instead of mock data
-  let recentChats = $state<any[]>([]);
 
-  // Element References
+  // Data
+  let message = $state("");
+  let messages = $state<Message[]>([]);
+  let chats = $state<Chat[]>([]);
+  let files = $state<any[]>([]);
+  let currentChatId = $state<number | null>(null);
+
+  // DOM References
   let textareaRef: HTMLTextAreaElement;
-  let chatContainer: HTMLDivElement; // <--- NEW: Reference to the scroll box
+  let chatContainer: HTMLDivElement;
 
-  // Function to refresh chats from DB
-  async function loadChats() {
+  // --- LIFECYCLE ---
+  onMount(async () => {
+    await loadChatList();
+  });
+
+  // --- BACKEND INTERACTIONS ---
+
+  async function loadChatList() {
     try {
-      recentChats = await invoke("get_chats");
+      chats = await invoke("get_chats");
     } catch (err) {
       console.error("Failed to load chats:", err);
     }
   }
 
-  // Run this the moment the app window appears
-  onMount(() => {
-    loadChats();
-  });
-
-  async function startNewChat() {
-    const title = "New Conversation " + (recentChats.length + 1);
+  async function loadChat(id: number) {
+    currentChatId = id;
     try {
-      // 1. CAPTURE the ID returned from Rust
-      const newId = await invoke<number>("save_chat", { title });
+      // Fetch messages from Rust
+      // Note: We use 'chat_id' to match the Rust function argument name exactly
+      const history = await invoke<Message[]>("get_messages", { chatId: id });
 
-      // 2. ASSIGN it to the state variable immediately
-      currentChatId = newId;
-
-      console.log("New chat created with ID:", currentChatId); // Debug check
-
-      await loadChats();
-      chatHistory = [{ role: "assistant", text: "How can I help you today?" }];
-
-      // Return the ID so sendMessage knows it exists
-      return newId;
+      messages = history;
+      await scrollToBottom();
     } catch (err) {
-      console.error(err);
-      return null;
+      console.error("Failed to load message history:", err);
     }
   }
 
-  // --- ACTIONS ---
+  // --- UI ACTIONS ---
 
-  // Helper: Scroll to bottom smoothly
-  async function scrollToBottom() {
-    await tick(); // Wait for the new message to actually render in the HTML
-    if (chatContainer) {
-      chatContainer.scrollTo({
-        top: chatContainer.scrollHeight,
-        behavior: "smooth",
+  // Resets the UI for a fresh conversation.
+  // We do NOT create a DB entry yet; that happens on the first message.
+  function startNewChat() {
+    currentChatId = null;
+    messages = [];
+    activeMenu = null;
+    if (textareaRef) textareaRef.focus();
+  }
+
+  async function sendMessage() {
+    if (!message.trim()) return;
+
+    const userText = message;
+    message = ""; // Clear input immediately
+    if (textareaRef) textareaRef.style.height = "auto"; // Reset height
+
+    // 1. Setup Chat ID (Create if new)
+    if (currentChatId === null) {
+      try {
+        const title =
+          userText.slice(0, 30) + (userText.length > 30 ? "..." : "");
+        currentChatId = await invoke<number>("save_chat", { title });
+        await loadChatList(); // Refresh sidebar to show the new chat
+      } catch (err) {
+        console.error("Failed to create new chat:", err);
+        return; // Stop if we can't save
+      }
+    }
+
+    // 2. Optimistic UI Update (Show user message immediately)
+    const userMsg: Message = { role: "user", content: userText };
+    messages = [...messages, userMsg];
+    await scrollToBottom();
+
+    // 3. Save User Message to DB
+    await invoke("save_message", {
+      chatId: currentChatId,
+      role: "user",
+      content: userText,
+    });
+
+    // 4. Trigger AI
+    isThinking = true;
+
+    try {
+      const response = await invoke<string>("ask_ollama", { prompt: userText });
+
+      // 5. Update UI with AI Response
+      const aiMsg: Message = { role: "assistant", content: response };
+      messages = [...messages, aiMsg];
+
+      // 6. Save AI Message to DB
+      await invoke("save_message", {
+        chatId: currentChatId,
+        role: "assistant",
+        content: response,
       });
+
+      await scrollToBottom();
+    } catch (e) {
+      console.error(e);
+      messages = [...messages, { role: "assistant", content: "Error: " + e }];
+    } finally {
+      isThinking = false;
     }
-  }
-
-  function closeMenu() {
-    activeMenu = null;
-  }
-
-  function deleteChat(id: number) {
-    recentChats = recentChats.filter((c) => c.id !== id);
-    activeMenu = null;
-  }
-
-  function deleteFile(name: string) {
-    files = files.filter((f) => f.name !== name);
-    activeMenu = null;
   }
 
   async function handleUpload() {
@@ -120,10 +169,55 @@
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      sendMessage();
+  async function deleteChat(id: number) {
+    try {
+      // 1. Tell Rust to delete it from the DB
+      await invoke("delete_chat", { chatId: id });
+
+      // 2. Remove it from the UI immediately
+      chats = chats.filter((c) => c.id !== id);
+
+      // 3. If we deleted the active chat, reset to "New Chat" mode
+      if (currentChatId === id) {
+        startNewChat();
+      }
+    } catch (err) {
+      console.error("Failed to delete chat:", err);
+    } finally {
+      activeMenu = null;
+    }
+  }
+
+  async function renameChat(id: number, currentTitle: string) {
+    activeMenu = null; // Close the menu immediately
+
+    // Simple browser prompt for the new name
+    const newTitle = prompt("Rename chat:", currentTitle);
+
+    // If user cancelled or entered empty string, do nothing
+    if (!newTitle || !newTitle.trim()) return;
+
+    try {
+      await invoke("rename_chat", { chatId: id, newTitle: newTitle });
+
+      // Update the UI immediately without reloading from DB
+      chats = chats.map((chat) =>
+        chat.id === id ? { ...chat, title: newTitle } : chat,
+      );
+    } catch (err) {
+      console.error("Failed to rename chat:", err);
+    }
+  }
+
+  // --- HELPERS ---
+
+  async function scrollToBottom() {
+    await tick(); // Wait for DOM update
+    if (chatContainer) {
+      chatContainer.scrollTo({
+        top: chatContainer.scrollHeight,
+        behavior: "smooth",
+      });
     }
   }
 
@@ -134,110 +228,16 @@
     }
   }
 
-  let currentChatId = $state<number | null>(null);
-
-  async function selectChat(id: number) {
-    currentChatId = id;
-    try {
-      // FIX: Add <any[]> generic to invoke
-      const history = await invoke<any[]>("get_messages", { chatId: id });
-
-      chatHistory = history.map((m) => ({
-        role: m.role,
-        text: m.content,
-      }));
-      scrollToBottom();
-    } catch (err) {
-      console.error(err);
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
     }
   }
 
-  async function sendMessage() {
-    // 1. Remove '!currentChatId' from this check so it doesn't block you
-    if (!message.trim() || isThinking) return;
-
-    // 2. If no chat is selected, create one automatically
-    if (!currentChatId) {
-      await startNewChat();
-
-      // If startNewChat didn't set the ID (depending on your implementation),
-      // grab the ID of the most recent chat we just created.
-      if (!currentChatId && recentChats.length > 0) {
-        // Assuming your DB sorts by newest or oldest, pick the appropriate one.
-        // Here we pick the last one in the list as a fallback.
-        currentChatId = recentChats[recentChats.length - 1].id;
-      }
-    }
-
-    const userText = message;
-    chatHistory.push({ role: "user", text: userText });
-
-    // SAVE USER MESSAGE TO DB
-    await invoke("save_message", {
-      chatId: currentChatId,
-      role: "user",
-      content: userText,
-    });
-
-    message = "";
-    isThinking = true;
-    scrollToBottom();
-
-    try {
-      const response = await invoke("ask_ollama", { prompt: userText });
-      chatHistory.push({ role: "assistant", text: response as string });
-
-      // SAVE AI MESSAGE TO DB
-      await invoke("save_message", {
-        chatId: currentChatId,
-        role: "assistant",
-        content: response as string,
-      });
-
-      scrollToBottom();
-    } catch (error) {
-      console.error(error);
-    } finally {
-      isThinking = false;
-    }
+  function closeMenu() {
+    activeMenu = null;
   }
-
-  // Update your sendMessage to save to the DB
-  // async function sendMessage() {
-  //   if (!message.trim() || isThinking || !currentChatId) return;
-
-  //   const userText = message;
-  //   chatHistory.push({ role: "user", text: userText });
-
-  //   // SAVE USER MESSAGE TO DB
-  //   await invoke("save_message", {
-  //     chatId: currentChatId,
-  //     role: "user",
-  //     content: userText,
-  //   });
-
-  //   message = "";
-  //   isThinking = true;
-  //   scrollToBottom();
-
-  //   try {
-  //     const response = await invoke("ask_ollama", { prompt: userText });
-  //     chatHistory.push({ role: "assistant", text: response as string });
-
-  //     // SAVE AI MESSAGE TO DB
-  //     await invoke("save_message", {
-  //       chatId: currentChatId,
-  //       role: "assistant",
-  //       content: response as string,
-  //     });
-
-  //     scrollToBottom();
-  //   } catch (error) {
-  //     // ... handle error ...
-  //   } finally {
-  //     isThinking = false;
-  //   }
-  // }
 </script>
 
 <div
@@ -256,7 +256,9 @@
         </div>
         <h1 class="text-xl font-bold tracking-tight">Owl</h1>
       </div>
+
       <button
+        onclick={startNewChat}
         class="w-full flex items-center gap-3 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg transition border border-zinc-700/50 mb-2"
       >
         <span class="text-lg">+</span> <span>New Chat</span>
@@ -277,16 +279,23 @@
             >›</span
           >
         </button>
+
         {#if showHistory}
           <div class="space-y-1">
-            {#each recentChats as chat}
+            {#each chats as chat}
               <div
-                class="group relative flex items-center justify-between px-3 py-2 rounded-md hover:bg-zinc-800/50 transition"
+                class="group relative flex items-center justify-between px-3 py-2 rounded-md transition cursor-pointer
+                {currentChatId === chat.id
+                  ? 'bg-zinc-800 text-white'
+                  : 'hover:bg-zinc-800/50 text-zinc-400'}"
               >
                 <button
-                  class="text-left truncate text-zinc-400 hover:text-zinc-200 text-xs flex-1"
-                  >{chat.title}</button
+                  onclick={() => loadChat(chat.id)}
+                  class="text-left truncate hover:text-zinc-200 text-xs flex-1"
                 >
+                  {chat.title}
+                </button>
+
                 <button
                   onclick={(e) => {
                     e.stopPropagation();
@@ -295,10 +304,20 @@
                   class="opacity-0 group-hover:opacity-100 p-1 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white transition"
                   >⋮</button
                 >
+
                 {#if activeMenu === chat.id}
                   <div
                     class="absolute right-0 top-8 z-50 w-32 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-100"
                   >
+                    <button
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        renameChat(chat.id, chat.title);
+                      }}
+                      class="w-full text-left px-4 py-2 text-xs text-zinc-300 hover:bg-zinc-800 transition border-b border-zinc-800"
+                      >✎ Rename</button
+                    >
+
                     <button
                       onclick={(e) => {
                         e.stopPropagation();
@@ -344,28 +363,6 @@
                   <span class="truncate text-zinc-300 text-xs">{file.name}</span
                   >
                 </div>
-                <button
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    activeMenu = activeMenu === file.name ? null : file.name;
-                  }}
-                  class="opacity-0 group-hover:opacity-100 p-1 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white transition"
-                  >⋮</button
-                >
-                {#if activeMenu === file.name}
-                  <div
-                    class="absolute right-0 top-8 z-50 w-32 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-100"
-                  >
-                    <button
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        deleteFile(file.name);
-                      }}
-                      class="w-full text-left px-4 py-2 text-xs text-red-400 hover:bg-red-500/10 transition"
-                      >🗑 Delete</button
-                    >
-                  </div>
-                {/if}
               </div>
             {/each}
             <button
@@ -374,8 +371,9 @@
                 handleUpload();
               }}
               class="w-full mt-2 py-2 border border-dashed border-zinc-700 text-zinc-500 hover:text-zinc-300 hover:border-zinc-500 rounded-md text-xs transition flex items-center justify-center gap-2"
-              ><span>+ Add Document</span></button
             >
+              <span>+ Add Document</span>
+            </button>
           </div>
         {/if}
       </div>
@@ -388,23 +386,23 @@
       class="flex-1 overflow-y-auto p-8 space-y-8 scroll-smooth"
       onclick={closeMenu}
     >
-      {#each chatHistory as chat}
+      {#each messages as msg}
         <div
-          class="flex {chat.role === 'user'
+          class="flex {msg.role === 'user'
             ? 'justify-end'
             : 'justify-start'} animate-in fade-in slide-in-from-bottom-2 duration-300"
         >
           <div
-            class="max-w-[85%] px-5 py-3.5 rounded-2xl leading-relaxed {chat.role ===
-            'user'
+            class="max-w-[85%] px-5 py-3.5 rounded-2xl leading-relaxed
+            {msg.role === 'user'
               ? 'bg-blue-600 text-white'
               : 'bg-zinc-900 border border-zinc-800 text-zinc-300'}"
           >
-            {#if chat.role === "user"}
-              <p class="whitespace-pre-wrap">{chat.text}</p>
+            {#if msg.role === "user"}
+              <p class="whitespace-pre-wrap">{msg.content}</p>
             {:else}
               <div class="prose prose-invert prose-sm max-w-none">
-                {@html marked(chat.text)}
+                {@html marked(msg.content)}
               </div>
             {/if}
           </div>
