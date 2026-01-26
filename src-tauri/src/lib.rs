@@ -1,7 +1,10 @@
+use regex::Regex;
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
+use std::fs::File;
+use std::io::Read;
 use tauri::Manager;
 
 #[derive(Serialize, Deserialize)]
@@ -10,23 +13,73 @@ struct OllamaResponse {
     done: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+struct OllamaMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct ChatRequest {
+    model: String,
+    messages: Vec<OllamaMessage>,
+    stream: bool,
+}
+
+#[derive(Deserialize)]
+struct OllamaChatResponse {
+    message: OllamaMessage,
+    done: bool,
+}
+
 #[tauri::command]
-async fn ask_ollama(prompt: String) -> Result<String, String> {
+async fn ask_ollama(chat_id: i64, app_handle: tauri::AppHandle) -> Result<String, String> {
+    // --- STEP 1: READ FROM DB (Synchronously) ---
+    // We wrap this in a block {} so 'conn' is dropped before we await the web request.
+    let history = {
+        let app_dir = app_handle
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?;
+        let db_path = app_dir.join("owl_database.db");
+        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+
+        let mut stmt = conn
+            .prepare("SELECT role, content FROM messages WHERE chat_id = ? ORDER BY timestamp ASC")
+            .map_err(|e| e.to_string())?;
+
+        let message_iter = stmt
+            .query_map(params![chat_id], |row| {
+                Ok(OllamaMessage {
+                    role: row.get(0)?,
+                    content: row.get(1)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut msgs = Vec::new();
+        for msg in message_iter {
+            msgs.push(msg.map_err(|e| e.to_string())?);
+        }
+        msgs
+    }; // <--- 'conn' dies here, so it's safe to await below
+
+    // --- STEP 2: SEND TO OLLAMA (Async) ---
     let client = reqwest::Client::new();
     let res = client
-        .post("http://localhost:11434/api/generate")
-        .json(&json!({
-            "model": "llama3.2", // Make sure this matches the model you pulled!
-            "prompt": prompt,
-            "stream": false      // We will switch to streaming later for the "typing" effect
-        }))
+        .post("http://localhost:11434/api/chat")
+        .json(&ChatRequest {
+            model: "llama3.2".to_string(), // Ensure this matches your model
+            messages: history,
+            stream: false,
+        })
         .send()
-        .await
+        .await // <--- Now safe because 'conn' is gone
         .map_err(|e| e.to_string())?;
 
     if res.status().is_success() {
-        let ollama_res: OllamaResponse = res.json().await.map_err(|e| e.to_string())?;
-        Ok(ollama_res.response)
+        let ollama_res: OllamaChatResponse = res.json().await.map_err(|e| e.to_string())?;
+        Ok(ollama_res.message.content)
     } else {
         Err(format!("Ollama Error: {}", res.status()))
     }
@@ -238,6 +291,50 @@ fn rename_chat(
     Ok(())
 }
 
+// --- HELPER: Extract text from DOCX (which is a Zip of XMLs) ---
+fn read_docx(path: &str) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+
+    // DOCX text is always stored in "word/document.xml"
+    let mut document_xml = archive
+        .by_name("word/document.xml")
+        .map_err(|_| "Invalid DOCX: Could not find content".to_string())?;
+
+    let mut xml_content = String::new();
+    document_xml
+        .read_to_string(&mut xml_content)
+        .map_err(|e| e.to_string())?;
+
+    // Use Regex to remove all XML tags (<...>) and leave just the text
+    let re = Regex::new(r"<[^>]*>").map_err(|e| e.to_string())?;
+    let text = re.replace_all(&xml_content, "").to_string();
+
+    Ok(text)
+}
+
+// --- MAIN COMMAND ---
+#[tauri::command]
+fn read_file_content(path: String) -> Result<String, String> {
+    let lower_path = path.to_lowercase();
+
+    // 1. PDF Handling
+    if lower_path.ends_with(".pdf") {
+        match pdf_extract::extract_text(&path) {
+            Ok(text) => Ok(text),
+            Err(e) => Err(format!("PDF Error: {}", e)),
+        }
+    }
+    // 2. DOCX Handling
+    else if lower_path.ends_with(".docx") {
+        read_docx(&path)
+    }
+    // 3. Fallback: Text / Code Files
+    else {
+        std::fs::read_to_string(&path).map_err(|e| format!("File Read Error: {}", e))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -256,6 +353,7 @@ pub fn run() {
             get_messages,
             delete_chat,
             rename_chat,
+            read_file_content,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

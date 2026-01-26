@@ -27,4 +27,7 @@ reqwest = { version = "0.13.1", features = ["json"] }
 lopdf = "0.39.0"
 rusqlite = { version = "0.38.0", features = ["bundled"] }
 text-splitter = "0.29.3"
+pdf-extract = "0.7"
+zip = "0.6"
+regex = "1"
 

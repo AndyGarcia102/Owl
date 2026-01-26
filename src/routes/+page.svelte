@@ -5,21 +5,18 @@
   import { tick, onMount } from "svelte";
 
   // --- INTERFACES ---
-  // Matches Rust `ChatEntry`
   interface Chat {
     id: number;
     title: string;
     timestamp: string;
   }
 
-  // Matches Rust `MessageEntry`
   interface Message {
     role: "user" | "assistant";
     content: string;
   }
 
   // --- CONFIGURATION ---
-  // Configure Marked for code highlighting and copy buttons
   const renderer = new marked.Renderer();
   renderer.code = ({ text, lang }) => {
     const id = Math.random().toString(36).slice(2, 11);
@@ -38,13 +35,8 @@
   marked.setOptions({ renderer });
 
   // --- STATE MANAGEMENT ---
-  // UI Flags
   let isThinking = $state(false);
-  let activeMenu = $state<string | number | null>(null);
-
-  // History
-  let showHistory = $state(true);
-  let showFiles = $state(true);
+  let activeMenu = $state<number | null>(null);
 
   // Data
   let message = $state("");
@@ -53,9 +45,14 @@
   let files = $state<any[]>([]);
   let currentChatId = $state<number | null>(null);
 
+  // Renaming State (THIS WAS MISSING)
+  let editingChatId = $state<number | null>(null);
+  let editingTitle = $state("");
+
   // DOM References
   let textareaRef: HTMLTextAreaElement;
   let chatContainer: HTMLDivElement;
+  let editInputRef: HTMLInputElement;
 
   // --- LIFECYCLE ---
   onMount(async () => {
@@ -63,7 +60,6 @@
   });
 
   // --- BACKEND INTERACTIONS ---
-
   async function loadChatList() {
     try {
       chats = await invoke("get_chats");
@@ -74,11 +70,9 @@
 
   async function loadChat(id: number) {
     currentChatId = id;
+    files = []; // <--- NEW: Clear pending files when switching chats
     try {
-      // Fetch messages from Rust
-      // Note: We use 'chat_id' to match the Rust function argument name exactly
       const history = await invoke<Message[]>("get_messages", { chatId: id });
-
       messages = history;
       await scrollToBottom();
     } catch (err) {
@@ -86,60 +80,150 @@
     }
   }
 
-  // --- UI ACTIONS ---
+  async function deleteChat(id: number) {
+    try {
+      await invoke("delete_chat", { chatId: id });
+      chats = chats.filter((c) => c.id !== id);
+      if (currentChatId === id) startNewChat();
+    } catch (err) {
+      console.error("Failed to delete chat:", err);
+    } finally {
+      activeMenu = null;
+    }
+  }
 
-  // Resets the UI for a fresh conversation.
-  // We do NOT create a DB entry yet; that happens on the first message.
+  // --- RENAMING LOGIC ---
+  async function startRename(chatId: number, currentTitle: string) {
+    activeMenu = null;
+    editingChatId = chatId;
+    editingTitle = currentTitle;
+    await tick();
+    if (editInputRef) editInputRef.focus();
+  }
+
+  async function submitRename() {
+    if (editingChatId === null) return;
+    if (!editingTitle.trim()) {
+      cancelRename();
+      return;
+    }
+
+    try {
+      await invoke("rename_chat", {
+        chatId: editingChatId,
+        newTitle: editingTitle,
+      });
+      chats = chats.map((c) =>
+        c.id === editingChatId ? { ...c, title: editingTitle } : c,
+      );
+    } catch (err) {
+      console.error("Failed to rename:", err);
+    } finally {
+      editingChatId = null;
+    }
+  }
+
+  function cancelRename() {
+    editingChatId = null;
+    editingTitle = "";
+  }
+
+  function handleRenameKeydown(e: KeyboardEvent) {
+    if (e.key === "Enter") submitRename();
+    if (e.key === "Escape") cancelRename();
+  }
+
+  // --- UI ACTIONS ---
   function startNewChat() {
     currentChatId = null;
     messages = [];
+    files = []; // <--- NEW: Clear pending files when starting fresh
     activeMenu = null;
     if (textareaRef) textareaRef.focus();
   }
 
   async function sendMessage() {
-    if (!message.trim()) return;
+    // Allow sending if there is text OR a file
+    if (!message.trim() && files.length === 0) return;
 
     const userText = message;
-    message = ""; // Clear input immediately
-    if (textareaRef) textareaRef.style.height = "auto"; // Reset height
+    message = "";
+    if (textareaRef) textareaRef.style.height = "auto";
 
     // 1. Setup Chat ID (Create if new)
     if (currentChatId === null) {
       try {
-        const title =
-          userText.slice(0, 30) + (userText.length > 30 ? "..." : "");
+        const title = userText.slice(0, 30) || "New Chat";
         currentChatId = await invoke<number>("save_chat", { title });
-        await loadChatList(); // Refresh sidebar to show the new chat
+        await loadChatList();
       } catch (err) {
         console.error("Failed to create new chat:", err);
-        return; // Stop if we can't save
+        return;
       }
     }
 
-    // 2. Optimistic UI Update (Show user message immediately)
-    const userMsg: Message = { role: "user", content: userText };
-    messages = [...messages, userMsg];
+    // 2. Prepare the Payload (Text + File)
+    let finalPrompt = userText;
+    let uiDisplayContent = userText; // What we show in the chat bubble
+
+    // --- NEW: Handle File Reading ---
+    if (files.length > 0) {
+      const file = files[0]; // Currently handling just 1 file
+      try {
+        // Read the file from disk using our new Rust command
+        const fileContent = await invoke<string>("read_file_content", {
+          path: file.path,
+        });
+
+        // Construct the "Context Injection" Prompt
+        finalPrompt = `I have uploaded a file named "${file.name}". Here is the content:\n\n${fileContent}\n\n---\n\nUser Question: ${userText}`;
+
+        // Optional: Update UI to show we sent a file
+        uiDisplayContent = `[File: ${file.name}]\n${userText}`;
+      } catch (err) {
+        console.error("Failed to read file:", err);
+        messages = [
+          ...messages,
+          { role: "assistant", content: "⚠️ Error reading file: " + err },
+        ];
+        return;
+      }
+    }
+
+    // 3. Optimistic UI Update
+    messages = [...messages, { role: "user", content: uiDisplayContent }];
     await scrollToBottom();
 
-    // 3. Save User Message to DB
+    // 4. Save User Message (We save the "Display" content to DB, or 'finalPrompt' if you want the full context saved)
     await invoke("save_message", {
       chatId: currentChatId,
       role: "user",
-      content: userText,
+      content: uiDisplayContent,
     });
 
-    // 4. Trigger AI
+    // 5. Clear Files (They are sent now)
+    files = [];
+
+    // 6. Trigger AI
     isThinking = true;
+    // ... inside sendMessage ...
 
+    // 5. Trigger AI
+    isThinking = true;
     try {
-      const response = await invoke<string>("ask_ollama", { prompt: userText });
+      console.log("Sending Request to Ollama for Chat ID:", currentChatId); // Debug Log
 
-      // 5. Update UI with AI Response
+      if (currentChatId === null) throw new Error("Chat ID is null!");
+
+      // FIX: Send BOTH formats to ensure the backend finds the one it wants
+      const response = await invoke<string>("ask_ollama", {
+        chatId: currentChatId,
+        chat_id: currentChatId,
+      });
+
       const aiMsg: Message = { role: "assistant", content: response };
       messages = [...messages, aiMsg];
 
-      // 6. Save AI Message to DB
       await invoke("save_message", {
         chatId: currentChatId,
         role: "assistant",
@@ -148,7 +232,7 @@
 
       await scrollToBottom();
     } catch (e) {
-      console.error(e);
+      console.error("Ollama Error:", e); // Check this in console if it fails
       messages = [...messages, { role: "assistant", content: "Error: " + e }];
     } finally {
       isThinking = false;
@@ -158,61 +242,31 @@
   async function handleUpload() {
     try {
       const selected = await open({
-        multiple: false,
-        filters: [{ name: "Documents", extensions: ["pdf", "txt", "docx"] }],
+        multiple: false, // Set to true if you want multiple
+        directory: false,
+        filters: [
+          {
+            name: "Documents",
+            extensions: ["pdf", "txt", "md", "rs", "js", "docx"],
+          },
+        ],
       });
+
       if (selected) {
-        files.push({ name: "New_Upload.pdf", status: "ready" });
+        // 'selected' is a string path (or array of paths if multiple: true)
+        const path = selected as string;
+        const name = path.split(/[\\/]/).pop() || "File"; // Extract filename from path
+
+        files = [...files, { name, path, status: "ready" }];
       }
     } catch (err) {
       console.error(err);
     }
   }
 
-  async function deleteChat(id: number) {
-    try {
-      // 1. Tell Rust to delete it from the DB
-      await invoke("delete_chat", { chatId: id });
-
-      // 2. Remove it from the UI immediately
-      chats = chats.filter((c) => c.id !== id);
-
-      // 3. If we deleted the active chat, reset to "New Chat" mode
-      if (currentChatId === id) {
-        startNewChat();
-      }
-    } catch (err) {
-      console.error("Failed to delete chat:", err);
-    } finally {
-      activeMenu = null;
-    }
-  }
-
-  async function renameChat(id: number, currentTitle: string) {
-    activeMenu = null; // Close the menu immediately
-
-    // Simple browser prompt for the new name
-    const newTitle = prompt("Rename chat:", currentTitle);
-
-    // If user cancelled or entered empty string, do nothing
-    if (!newTitle || !newTitle.trim()) return;
-
-    try {
-      await invoke("rename_chat", { chatId: id, newTitle: newTitle });
-
-      // Update the UI immediately without reloading from DB
-      chats = chats.map((chat) =>
-        chat.id === id ? { ...chat, title: newTitle } : chat,
-      );
-    } catch (err) {
-      console.error("Failed to rename chat:", err);
-    }
-  }
-
   // --- HELPERS ---
-
   async function scrollToBottom() {
-    await tick(); // Wait for DOM update
+    await tick();
     if (chatContainer) {
       chatContainer.scrollTo({
         top: chatContainer.scrollHeight,
@@ -267,28 +321,29 @@
 
     <div class="flex-1 overflow-y-auto px-4 space-y-6 pb-4">
       <div>
-        <button
-          onclick={(e) => {
-            e.stopPropagation();
-            showHistory = !showHistory;
-          }}
-          class="flex items-center justify-between w-full text-[11px] font-bold text-zinc-500 uppercase tracking-widest mb-2 hover:text-zinc-300 transition"
+        <div
+          class="flex items-center justify-between w-full text-[11px] font-bold text-zinc-500 uppercase tracking-widest mb-2 px-2"
         >
           <span>Recent Chats</span>
-          <span class="transform transition {showHistory ? 'rotate-90' : ''}"
-            >›</span
-          >
-        </button>
+        </div>
 
-        {#if showHistory}
-          <div class="space-y-1">
-            {#each chats as chat}
-              <div
-                class="group relative flex items-center justify-between px-3 py-2 rounded-md transition cursor-pointer
-                {currentChatId === chat.id
-                  ? 'bg-zinc-800 text-white'
-                  : 'hover:bg-zinc-800/50 text-zinc-400'}"
-              >
+        <div class="space-y-1">
+          {#each chats as chat}
+            <div
+              class="group relative flex items-center justify-between px-3 py-2 rounded-md transition
+              {currentChatId === chat.id
+                ? 'bg-zinc-800 text-white'
+                : 'hover:bg-zinc-800/50 text-zinc-400'}"
+            >
+              {#if editingChatId === chat.id}
+                <input
+                  bind:this={editInputRef}
+                  bind:value={editingTitle}
+                  onkeydown={handleRenameKeydown}
+                  onblur={submitRename}
+                  class="flex-1 bg-zinc-900 text-white text-xs px-2 py-1 rounded border border-blue-500 outline-none"
+                />
+              {:else}
                 <button
                   onclick={() => loadChat(chat.id)}
                   class="text-left truncate hover:text-zinc-200 text-xs flex-1"
@@ -312,7 +367,7 @@
                     <button
                       onclick={(e) => {
                         e.stopPropagation();
-                        renameChat(chat.id, chat.title);
+                        startRename(chat.id, chat.title);
                       }}
                       class="w-full text-left px-4 py-2 text-xs text-zinc-300 hover:bg-zinc-800 transition border-b border-zinc-800"
                       >✎ Rename</button
@@ -328,54 +383,10 @@
                     >
                   </div>
                 {/if}
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </div>
-
-      <div>
-        <button
-          onclick={(e) => {
-            e.stopPropagation();
-            showFiles = !showFiles;
-          }}
-          class="flex items-center justify-between w-full text-[11px] font-bold text-zinc-500 uppercase tracking-widest mb-2 hover:text-zinc-300 transition"
-        >
-          <span>Knowledge Base</span>
-          <span class="transform transition {showFiles ? 'rotate-90' : ''}"
-            >›</span
-          >
-        </button>
-        {#if showFiles}
-          <div class="space-y-2">
-            {#each files as file}
-              <div
-                class="group relative flex items-center justify-between px-3 py-2 bg-zinc-900/40 rounded-md border border-zinc-800/50 hover:border-zinc-700 transition"
-              >
-                <div class="flex items-center gap-2 overflow-hidden">
-                  <div
-                    class="w-2 h-2 rounded-full flex-shrink-0 {file.status ===
-                    'indexed'
-                      ? 'bg-emerald-500'
-                      : 'bg-amber-500'}"
-                  ></div>
-                  <span class="truncate text-zinc-300 text-xs">{file.name}</span
-                  >
-                </div>
-              </div>
-            {/each}
-            <button
-              onclick={(e) => {
-                e.stopPropagation();
-                handleUpload();
-              }}
-              class="w-full mt-2 py-2 border border-dashed border-zinc-700 text-zinc-500 hover:text-zinc-300 hover:border-zinc-500 rounded-md text-xs transition flex items-center justify-center gap-2"
-            >
-              <span>+ Add Document</span>
-            </button>
-          </div>
-        {/if}
+              {/if}
+            </div>
+          {/each}
+        </div>
       </div>
     </div>
   </aside>
@@ -416,12 +427,14 @@
           >
         </div>
       {/if}
+
+      <div class="h-24"></div>
     </div>
 
-    <div class="p-8 pt-0" onclick={closeMenu}>
-      <div class="max-w-4xl mx-auto relative group">
+    <div class="p-6 pb-8" onclick={closeMenu}>
+      <div class="max-w-4xl mx-auto">
         <div
-          class="relative flex bg-zinc-900 border border-zinc-800 rounded-2xl focus-within:border-zinc-600 transition shadow-2xl items-end"
+          class="bg-zinc-900 border border-zinc-800 rounded-3xl focus-within:border-zinc-600 focus-within:bg-zinc-900/80 transition shadow-2xl flex flex-col"
         >
           <textarea
             bind:this={textareaRef}
@@ -430,18 +443,65 @@
             onkeydown={handleKeydown}
             placeholder="Ask anything..."
             rows="1"
-            class="flex-1 bg-transparent border-none py-4 px-6 focus:ring-0 outline-none text-base text-zinc-200 placeholder:text-zinc-600 resize-none max-h-48 overflow-y-auto"
+            class="w-full bg-transparent border-none pt-4 px-5 focus:ring-0 outline-none text-base text-zinc-200 placeholder:text-zinc-500 resize-none max-h-64 overflow-y-auto"
           ></textarea>
 
-          <div class="pb-3 pr-3">
+          <div class="flex justify-between items-center px-3 pb-3 pt-2">
+            <button
+              onclick={handleUpload}
+              class="{files.length > 0
+                ? 'px-4 w-auto'
+                : 'w-10'} h-10 rounded-full hover:bg-zinc-800 text-zinc-400 hover:text-white transition flex items-center justify-center gap-2"
+              title="Add files"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M5 12h14" /><path d="M12 5v14" />
+              </svg>
+
+              {#if files.length > 0}
+                <span
+                  class="text-xs bg-blue-600 text-white px-2 py-0.5 rounded-full font-bold"
+                  >{files.length}</span
+                >
+              {/if}
+            </button>
+
             <button
               onclick={sendMessage}
               disabled={!message.trim() || isThinking}
-              class="bg-white text-black h-8 w-8 rounded-lg font-bold hover:bg-zinc-200 disabled:opacity-30 disabled:hover:bg-white transition flex items-center justify-center"
+              class="p-2 bg-white text-black rounded-full hover:bg-zinc-200 disabled:opacity-30 disabled:hover:bg-white transition"
             >
-              ↑
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                class="lucide lucide-arrow-up"
+                ><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></svg
+              >
             </button>
           </div>
+        </div>
+
+        <div class="text-center mt-3">
+          <p class="text-[10px] text-zinc-600">
+            Owl can make mistakes. Check important info.
+          </p>
         </div>
       </div>
     </div>
