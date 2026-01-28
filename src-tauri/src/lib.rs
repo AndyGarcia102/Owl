@@ -1,7 +1,6 @@
 use regex::Regex;
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
@@ -33,10 +32,13 @@ struct OllamaChatResponse {
 }
 
 #[tauri::command]
-async fn ask_ollama(chat_id: i64, app_handle: tauri::AppHandle) -> Result<String, String> {
-    // --- STEP 1: READ FROM DB (Synchronously) ---
-    // We wrap this in a block {} so 'conn' is dropped before we await the web request.
-    let history = {
+async fn ask_ollama(
+    chat_id: i64,
+    prompt: Option<String>, // <--- THIS IS CRITICAL
+    app_handle: tauri::AppHandle,
+) -> Result<String, String> {
+    // 1. Read history from DB
+    let mut history = {
         let app_dir = app_handle
             .path()
             .app_data_dir()
@@ -62,19 +64,36 @@ async fn ask_ollama(chat_id: i64, app_handle: tauri::AppHandle) -> Result<String
             msgs.push(msg.map_err(|e| e.to_string())?);
         }
         msgs
-    }; // <--- 'conn' dies here, so it's safe to await below
+    };
 
-    // --- STEP 2: SEND TO OLLAMA (Async) ---
+    // 2. INJECT THE FILE CONTENT
+    // If the frontend sent a 'prompt' (which includes the file), we use that
+    // instead of the simple text found in the database.
+    if let Some(actual_prompt) = prompt {
+        if let Some(last_msg) = history.last_mut() {
+            // Overwrite the last message (which is currently just "[File: ...]")
+            // with the full content including the <file_content> tags.
+            last_msg.content = actual_prompt;
+        } else {
+            // Fallback: If history was empty for some reason, add the prompt as a new message
+            history.push(OllamaMessage {
+                role: "user".to_string(),
+                content: actual_prompt,
+            });
+        }
+    }
+
+    // 3. Send to Ollama
     let client = reqwest::Client::new();
     let res = client
         .post("http://localhost:11434/api/chat")
         .json(&ChatRequest {
-            model: "llama3.2".to_string(), // Ensure this matches your model
+            model: "llama3.2".to_string(),
             messages: history,
             stream: false,
         })
         .send()
-        .await // <--- Now safe because 'conn' is gone
+        .await
         .map_err(|e| e.to_string())?;
 
     if res.status().is_success() {
@@ -292,25 +311,40 @@ fn rename_chat(
 }
 
 // --- HELPER: Extract text from DOCX (which is a Zip of XMLs) ---
+// Replace the existing read_docx function
 fn read_docx(path: &str) -> Result<String, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let file = File::open(path).map_err(|e| format!("Could not open file: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Could not unzip DOCX: {}", e))?;
 
-    // DOCX text is always stored in "word/document.xml"
-    let mut document_xml = archive
-        .by_name("word/document.xml")
-        .map_err(|_| "Invalid DOCX: Could not find content".to_string())?;
+    // Try to find the main document XML
+    let mut document_xml = archive.by_name("word/document.xml").map_err(|_| {
+        "Invalid DOCX: 'word/document.xml' not found. Is this a valid Word file?".to_string()
+    })?;
 
     let mut xml_content = String::new();
     document_xml
         .read_to_string(&mut xml_content)
         .map_err(|e| e.to_string())?;
 
-    // Use Regex to remove all XML tags (<...>) and leave just the text
-    let re = Regex::new(r"<[^>]*>").map_err(|e| e.to_string())?;
-    let text = re.replace_all(&xml_content, "").to_string();
+    // --- BETTER PARSING LOGIC ---
+    // Instead of stripping all tags (which might delete text if formatting is weird),
+    // we specifically look for the <w:t> tags which contain the actual text.
+    let mut text_output = String::new();
+    let re = Regex::new(r"<w:t[^>]*>([^<]*)</w:t>").map_err(|e| e.to_string())?;
 
-    Ok(text)
+    for cap in re.captures_iter(&xml_content) {
+        if let Some(matched_text) = cap.get(1) {
+            text_output.push_str(matched_text.as_str());
+            text_output.push(' '); // Add space between words/segments
+        }
+    }
+
+    if text_output.is_empty() {
+        return Err("DOCX Parsed but found no text content.".to_string());
+    }
+
+    Ok(text_output)
 }
 
 // --- MAIN COMMAND ---
@@ -335,6 +369,27 @@ fn read_file_content(path: String) -> Result<String, String> {
     }
 }
 
+#[tauri::command]
+fn delete_all_chats(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let app_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?;
+    let db_path = app_dir.join("owl_database.db");
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+
+    // Delete everything
+    conn.execute("DELETE FROM messages", [])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM chats", [])
+        .map_err(|e| e.to_string())?;
+
+    // Optional: Vacuum to reclaim disk space
+    conn.execute("VACUUM", []).map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -354,6 +409,7 @@ pub fn run() {
             delete_chat,
             rename_chat,
             read_file_content,
+            delete_all_chats,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
