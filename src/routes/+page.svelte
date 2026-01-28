@@ -192,28 +192,40 @@
 
     // --- Handle File Reading ---
     if (files.length > 0) {
-      const file = files[0];
-      try {
-        const fileContent = await invoke<string>("read_file_content", {
-          path: file.path,
-        });
-        // console.log(${fileContent});
-        // Construct the prompt that the AI will see
-        finalPrompt = `I have uploaded a file named "${file.name}". Please refer to the content inside the tags below as the files names content.
-        <file_content>
-        ${fileContent}
-        </file_content>
-        User Question: ${userText}`;
+      let combinedFileContent = "";
+      let combinedUiTags = "";
 
-        // Construct the message the User will see in the UI
-        uiDisplayContent = `[File: ${file.name}]\n${userText}`;
-      } catch (err) {
-        console.error("File read error:", err);
-        messages = [
-          ...messages,
-          { role: "assistant", content: "Error reading file: " + err },
-        ];
-        return;
+      // 1. Loop through ALL files
+      for (const file of files) {
+        try {
+          console.log("Reading:", file.name);
+          const content = await invoke<string>("read_file_content", {
+            path: file.path,
+          });
+
+          // Append to the AI prompt
+          combinedFileContent += `
+          File Name: "${file.name}"
+          <file_content>
+          ${content}
+          </file_content>
+          -----------------------------------
+          `;
+
+          // Append to the UI display (Creates a card for each file)
+          combinedUiTags += `[File: ${file.name}]\n`;
+        } catch (err) {
+          console.error(`Error reading ${file.name}:`, err);
+          // Optional: Add a visual error to the chat
+          combinedUiTags += `[Error: Failed to read ${file.name}]\n`;
+        }
+      }
+
+      // 2. Construct final messages
+      if (combinedFileContent) {
+        finalPrompt = `I have uploaded the following files:\n${combinedFileContent}\n\nUser Question: ${userText}`;
+        // Put the file cards at the top of the message
+        uiDisplayContent = `${combinedUiTags}\n\n${userText}`;
       }
     }
 
@@ -264,25 +276,83 @@
     }
   }
 
+  // --- UI HELPER: Transform text tags into UI cards ---
+  function enhanceMessageContent(content: string): string {
+    // Regex to find "[File: filename.ext]"
+    return content.replace(/\[File: (.*?)\]/g, (match, filename) => {
+      const ext = filename.split(".").pop()?.toLowerCase() || "";
+
+      // --- 1. Determine Type & Styling ---
+      let typeLabel = "File";
+      let iconClass = "text-zinc-400 bg-zinc-700/50"; // Default Gray
+
+      // Word / Docs
+      if (["docx", "doc"].includes(ext)) {
+        typeLabel = "Doc";
+        iconClass = "text-blue-400 bg-blue-900/20";
+      }
+      // Text / Code
+      else if (["txt", "md", "rs", "ts", "js", "json"].includes(ext)) {
+        typeLabel = "Plain Text";
+        iconClass = "text-zinc-300 bg-zinc-700/50";
+      }
+      // PDF
+      else if (ext === "pdf") {
+        typeLabel = "PDF";
+        iconClass = "text-red-400 bg-red-900/20";
+      }
+
+      // --- 2. Render the "Gemini-style" Card ---
+      // We use 'inline-flex' so multiple files sit side-by-side
+      return `
+      <div class="inline-flex items-center gap-3 p-3 pr-8 my-2 mr-2 rounded-2xl bg-zinc-800 border border-zinc-700/60 shadow-sm hover:bg-zinc-750 transition-colors select-none group min-w-[200px]">
+        
+        <div class="w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${iconClass} border border-white/5">
+          <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            ${["docx", "doc"].includes(ext) ? '<path d="M8 13h8"/><path d="M8 17h8"/><path d="M8 9h8"/>' : ""} 
+          </svg>
+        </div>
+        
+        <div class="flex flex-col text-left">
+          <span class="text-sm font-medium text-zinc-200 truncate max-w-[140px]" title="${filename}">
+            ${filename}
+          </span>
+          <span class="text-[11px] text-zinc-500 font-medium tracking-wide">
+            ${typeLabel}
+          </span>
+        </div>
+      </div>
+    `;
+    });
+  }
+
   async function handleUpload() {
     try {
       const selected = await open({
-        multiple: false, // Set to true if you want multiple
+        multiple: true, // Set to true if you want multiple
         directory: false,
         filters: [
           {
             name: "Documents",
-            extensions: ["pdf", "txt", "md", "rs", "js", "docx"],
+            extensions: ["pdf", "txt", "md", "rs", "js", "ts", "docx"],
           },
         ],
       });
 
       if (selected) {
         // 'selected' is a string path (or array of paths if multiple: true)
-        const path = selected as string;
-        const name = path.split(/[\\/]/).pop() || "File"; // Extract filename from path
+        const paths = Array.isArray(selected) ? selected : [selected];
+        // 3. Map all paths to your file object structure
+        const newFiles = paths.map((path) => ({
+          name: path.split(/[\\/]/).pop() || "File",
+          path: path,
+          status: "ready",
+        }));
 
-        files = [...files, { name, path, status: "ready" }];
+        // 4. Append to existing files instead of overwriting
+        files = [...files, ...newFiles];
       }
     } catch (err) {
       console.error(err);
@@ -312,6 +382,11 @@
       e.preventDefault();
       sendMessage();
     }
+  }
+
+  function removeFile(index: number) {
+    // Filter out the file at the specific index
+    files = files.filter((_, i) => i !== index);
   }
 
   function closeMenu() {
@@ -539,10 +614,12 @@
               : 'bg-zinc-900 border border-zinc-800 text-zinc-300'}"
           >
             {#if msg.role === "user"}
-              <p class="whitespace-pre-wrap">{msg.content}</p>
+              <div class="whitespace-pre-wrap">
+                {@html enhanceMessageContent(msg.content)}
+              </div>
             {:else}
               <div class="prose prose-invert prose-sm max-w-none">
-                {@html marked(msg.content)}
+                {@html marked(enhanceMessageContent(msg.content))}
               </div>
             {/if}
           </div>
@@ -563,8 +640,70 @@
     <div class="p-6 pb-8">
       <div class="max-w-4xl mx-auto">
         <div
-          class="bg-zinc-900 border border-zinc-800 rounded-3xl focus-within:border-zinc-600 focus-within:bg-zinc-900/80 transition shadow-2xl flex flex-col"
+          class="bg-zinc-900 border border-zinc-800 rounded-3xl focus-within:border-zinc-600 focus-within:bg-zinc-900/80 transition shadow-2xl flex flex-col relative z-0"
         >
+          {#if files.length > 0}
+            <div
+              class="flex gap-2 px-4 pt-4 overflow-x-auto scrollbar-hide z-10"
+            >
+              {#each files as file, i}
+                <div
+                  class="flex items-center gap-2 bg-zinc-800 border border-zinc-700/50 rounded-xl px-3 py-2 shrink-0 animate-in fade-in slide-in-from-bottom-2 duration-200"
+                >
+                  <div class="bg-zinc-700/50 p-1.5 rounded-lg text-zinc-400">
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      ><path
+                        d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"
+                      /><polyline points="14 2 14 8 20 8" /></svg
+                    >
+                  </div>
+
+                  <span
+                    class="text-xs text-zinc-200 font-medium max-w-[120px] truncate"
+                  >
+                    {file.name}
+                  </span>
+
+                  <button
+                    onclick={(e) => {
+                      e.stopPropagation(); // <--- PREVENTS OPENING FILE DIALOG
+                      removeFile(i);
+                    }}
+                    class="ml-1 p-1 hover:bg-zinc-700 text-zinc-500 hover:text-red-400 rounded-full transition cursor-pointer"
+                    title="Remove"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      ><line x1="18" y1="6" x2="6" y2="18"></line><line
+                        x1="6"
+                        y1="6"
+                        x2="18"
+                        y2="18"
+                      ></line></svg
+                    >
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
           <textarea
             bind:this={textareaRef}
             bind:value={message}
@@ -578,9 +717,7 @@
           <div class="flex justify-between items-center px-3 pb-3 pt-2">
             <button
               onclick={handleUpload}
-              class="{files.length > 0
-                ? 'px-4 w-auto'
-                : 'w-10'} h-10 rounded-full hover:bg-zinc-800 text-zinc-400 hover:text-white transition flex items-center justify-center gap-2"
+              class="w-10 h-10 rounded-full hover:bg-zinc-800 text-zinc-400 hover:text-white transition flex items-center justify-center relative z-20"
               title="Add files"
             >
               <svg
@@ -595,17 +732,11 @@
                 stroke-linejoin="round"
                 ><path d="M5 12h14" /><path d="M12 5v14" /></svg
               >
-              {#if files.length > 0}
-                <span
-                  class="text-xs bg-blue-600 text-white px-2 py-0.5 rounded-full font-bold"
-                  >{files.length}</span
-                >
-              {/if}
             </button>
 
             <button
               onclick={sendMessage}
-              disabled={!message.trim() || isThinking}
+              disabled={(!message.trim() && files.length === 0) || isThinking}
               class="w-10 h-10 bg-white text-black rounded-full hover:bg-zinc-200 disabled:opacity-30 disabled:hover:bg-white transition flex items-center justify-center"
             >
               <svg
