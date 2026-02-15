@@ -8,6 +8,17 @@
   "permissions": [
     "core:default",
     "opener:default",
-    "dialog:default"
+    "dialog:default",
+    "shell:default",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "ollama",
+          "args": ["serve", "pull", "run"],
+          "sidecar": true
+        }
+      ]
+    }
   ]
 }

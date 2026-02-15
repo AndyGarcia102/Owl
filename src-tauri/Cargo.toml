@@ -30,4 +30,5 @@ text-splitter = "0.29.3"
 pdf-extract = "0.7"
 zip = "0.6"
 regex = "1"
+tauri-plugin-shell = "2"
 

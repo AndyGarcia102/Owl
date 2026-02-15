@@ -1,16 +1,13 @@
 use regex::Regex;
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
+use tauri::path::BaseDirectory;
 use tauri::Manager;
-
-#[derive(Serialize, Deserialize)]
-struct OllamaResponse {
-    response: String,
-    done: bool,
-}
+use tauri_plugin_shell::ShellExt;
 
 #[derive(Serialize, Deserialize)]
 struct OllamaMessage {
@@ -390,13 +387,87 @@ fn delete_all_chats(app_handle: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+async fn init_bundled_model(app_handle: tauri::AppHandle) -> Result<(), String> {
+    // 1. Get the absolute path
+    let resource_path = app_handle
+        .path()
+        .resolve("models/llama3.2.gguf", BaseDirectory::Resource)
+        .map_err(|e| format!("Failed to find model resource: {}", e))?;
+
+    // 2. Convert to string and STRIP the "\\?\" prefix if present
+    let raw_path = resource_path.to_string_lossy().to_string();
+    let clean_path = if raw_path.starts_with("\\\\?\\") {
+        &raw_path[4..]
+    } else {
+        &raw_path
+    };
+
+    // 3. FIX: Replace Backslashes (\) with Forward Slashes (/)
+    // Ollama (Go) handles forward slashes correctly on Windows, avoiding escape hell.
+    let final_path = clean_path.replace("\\", "/");
+
+    println!("DEBUG: Sending path to Ollama: {}", final_path);
+
+    // 4. Send the request
+    let client = reqwest::Client::new();
+    let res = client
+        .post("http://localhost:11434/api/create")
+        .json(&json!({
+            "name": "llama3.2",
+            // Use quotes around the path to handle spaces safely
+            "modelfile": format!("FROM \"{}\"", final_path),
+            "stream": false // Optional: cleaner response handling
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to connect to Ollama sidecar: {}", e))?;
+
+    // 5. Capture status before consuming body
+    let status = res.status();
+    if status.is_success() {
+        println!("SUCCESS: Bundled model 'llama3.2' initialized!");
+        Ok(())
+    } else {
+        let err_text = res.text().await.unwrap_or_default();
+        Err(format!("Ollama Error: {} - {}", status, err_text))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            // Initialize the database on startup
+            let handle = app.handle().clone();
+
+            // 1. Spawn Ollama Sidecar (Your existing code)
+            tauri::async_runtime::spawn(async move {
+                let (mut rx, mut _child) = handle
+                    .shell()
+                    .sidecar("ollama")
+                    .expect("failed to create sidecar")
+                    .args(["serve"])
+                    .spawn()
+                    .expect("Failed to spawn ollama");
+
+                // ... your existing logging loop ...
+            });
+
+            // 2. NEW: Initialize the Model (Run in background so it doesn't freeze startup)
+            let handle2 = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                // Wait 2 seconds for Ollama server to start up
+                std::thread::sleep(std::time::Duration::from_secs(2));
+
+                match init_bundled_model(handle2).await {
+                    Ok(_) => println!("Model Loaded Successfully"),
+                    Err(e) => println!("Model Load Error: {}", e),
+                }
+            });
+
+            // 3. Init DB
             init_db(app.handle())?;
             Ok(())
         })

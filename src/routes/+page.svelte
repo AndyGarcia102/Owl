@@ -389,6 +389,31 @@
     files = files.filter((_, i) => i !== index);
   }
 
+  // Extract filenames from the message string
+  function extractFiles(content: string): string[] {
+    const matches = [...content.matchAll(/\[File: (.*?)\]/g)];
+    return matches.map((m) => m[1]);
+  }
+
+  // Remove file tags to get the clean user text
+  function cleanText(content: string): string {
+    return content.replace(/\[File: .*?\]/g, "").trim();
+  }
+
+  // Re-use your styling logic to generate a card HTML string
+  function getFileIcon(filename: string) {
+    const ext = filename.split(".").pop()?.toLowerCase() || "";
+    let iconClass = "text-zinc-400 bg-zinc-700/50";
+
+    if (["docx", "doc"].includes(ext))
+      iconClass = "text-blue-400 bg-blue-900/20";
+    else if (["pdf"].includes(ext)) iconClass = "text-red-400 bg-red-900/20";
+    else if (["txt", "md", "rs", "ts", "js"].includes(ext))
+      iconClass = "text-zinc-300 bg-zinc-700/50";
+
+    return { ext, iconClass };
+  }
+
   function closeMenu() {
     activeMenu = null;
   }
@@ -602,27 +627,80 @@
       class="flex-1 overflow-y-auto p-8 space-y-8 scroll-smooth"
     >
       {#each messages as msg}
+        {@const text =
+          msg.role === "user" ? cleanText(msg.content) : msg.content}
+        {@const fileNames =
+          msg.role === "user" ? extractFiles(msg.content) : []}
+
         <div
-          class="flex {msg.role === 'user'
-            ? 'justify-end'
-            : 'justify-start'} animate-in fade-in slide-in-from-bottom-2 duration-300"
+          class="flex flex-col mb-6 {msg.role === 'user'
+            ? 'items-end'
+            : 'items-start'} animate-in fade-in slide-in-from-bottom-2 duration-300"
         >
-          <div
-            class="max-w-[85%] px-5 py-3.5 rounded-2xl leading-relaxed
-            {msg.role === 'user'
-              ? 'bg-blue-600 text-white'
-              : 'bg-zinc-900 border border-zinc-800 text-zinc-300'}"
-          >
-            {#if msg.role === "user"}
-              <div class="whitespace-pre-wrap">
-                {@html enhanceMessageContent(msg.content)}
-              </div>
-            {:else}
-              <div class="prose prose-invert prose-sm max-w-none">
-                {@html marked(enhanceMessageContent(msg.content))}
-              </div>
-            {/if}
-          </div>
+          {#if fileNames.length > 0}
+            <div
+              class="flex flex-wrap gap-2 mb-2 {msg.role === 'user'
+                ? 'justify-end'
+                : 'justify-start'}"
+            >
+              {#each fileNames as filename}
+                {@const { iconClass } = getFileIcon(filename)}
+                <div
+                  class="flex items-center gap-3 p-3 rounded-2xl bg-zinc-800 border border-zinc-700/60 shadow-sm max-w-[250px]"
+                >
+                  <div
+                    class="w-10 h-10 rounded-lg flex items-center justify-center shrink-0 {iconClass} border border-white/5"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path
+                        d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"
+                      />
+                      <polyline points="14 2 14 8 20 8" />
+                    </svg>
+                  </div>
+                  <div class="flex flex-col text-left overflow-hidden">
+                    <span
+                      class="text-sm font-medium text-zinc-200 truncate"
+                      title={filename}
+                    >
+                      {filename}
+                    </span>
+                    <span
+                      class="text-[10px] text-zinc-500 uppercase font-bold tracking-wider"
+                      >Attachment</span
+                    >
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          {#if text || msg.role === "assistant"}
+            <div
+              class="max-w-[85%] px-5 py-3.5 rounded-2xl leading-relaxed shadow-md
+        {msg.role === 'user'
+                ? 'bg-blue-600 text-white rounded-tr-sm'
+                : 'bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-tl-sm'}"
+            >
+              {#if msg.role === "user"}
+                <p class="whitespace-pre-wrap">{text}</p>
+              {:else}
+                <div class="prose prose-invert prose-sm max-w-none">
+                  {@html marked(text)}
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/each}
 
