@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "owl",
+  "productName": "Owl",
   "version": "0.1.0",
   "identifier": "com.owl.app",
   "build": {
@@ -12,9 +12,9 @@
   "app": {
     "windows": [
       {
-        "title": "owl",
-        "width": 800,
-        "height": 600
+        "title": "Owl",
+        "width": 1000,
+        "height": 700
       }
     ],
     "security": {
@@ -30,6 +30,12 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "externalBin": [
+    "ollama" 
+    ],
+    "resources": [
+    "models/*"
     ]
   }
 }
